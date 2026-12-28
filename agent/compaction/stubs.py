@@ -26,6 +26,8 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 from agent.compaction.attempt import is_demoted_stub, without_skill_safety_rule
+from session_rules.recovery import tool_may_have_side_effect
+from session_rules.tool_outcomes import is_unfinished_tool_result
 
 # The elision-marker half is imported by light, widely used modules (tools/calls.py, the LSP reporter,
 # platform adapters, CLI helpers), so the heavy dependencies (message metadata, tool-result archives,
@@ -253,6 +255,17 @@ def _cc():
     return context_compressor
 
 
+def shortened_result(row: dict[str, Any], content: str, tool_name: str = "") -> dict[str, Any]:
+    """Tool *row* with the shorter *content*. The marker saying its call may have run without finishing goes with the
+    cut text, so it is kept as the row's ``effect_disposition``, which a resume reads. Decided from the whole result,
+    never from a stub; a disposition the row already has stands. *tool_name* is for older rows stored without one."""
+    shortened = {**row, "content": content}
+    name = row.get("tool_name") or row.get("name") or tool_name
+    if row.get("effect_disposition") is None and tool_may_have_side_effect(name) and is_unfinished_tool_result(row):
+        shortened["effect_disposition"] = "unknown"
+    return shortened
+
+
 def excerpt_running_turn(rows: list[dict[str, Any]], engine: Any) -> None:
     """Shrink a UID-less engine's restored tool round, not its ask, call IDs or loaded skills.
 
@@ -288,7 +301,7 @@ def excerpt_running_turn(rows: list[dict[str, Any]], engine: Any) -> None:
             excerpt = elide_middle(body, edge, edge)
         if len(excerpt) >= len(body):
             continue
-        rows[i] = {**original, "content": excerpt}
+        rows[i] = shortened_result(original, excerpt, name)
         mark_unread_excerpt(rows[i])
         rows[i].pop("api_content", None)
         size -= len(body) - len(excerpt)
@@ -891,7 +904,7 @@ class ProactivePruneMixin:
             and not cc._is_protected_skill_row(tool_name, tool_args, protected_skills)
             and len(excerpt := unread_excerpt_stub(tool_name, tool_args, content, msg.get("effect_disposition"))) < len(content)
         ):
-            result[idx] = {**msg, "content": excerpt}
+            result[idx] = shortened_result(msg, excerpt, tool_name)
             mark_unread_excerpt(result[idx])
             return True
         return cls._demote_tool_result_at(result, idx, call_id_to_tool, min_prune_chars, protected_skills)

@@ -5,7 +5,9 @@ import json
 import pytest
 
 from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS, _summarize_tool_result, _is_summary_stub, _skill_view_failed
-from agent.compaction.stubs import fallback_tool_action
+from agent.compaction.attempt import demote_stale_tail_tools
+from agent.compaction.stubs import excerpt_running_turn, fallback_tool_action
+from agent.subagents.effect_occurrences import pending_calls
 from agent.tool_dispatch_helpers import make_tool_result_message
 from tools.results import ARCHIVE_POINTER_SEP
 
@@ -114,3 +116,75 @@ def test_failed_external_call_is_marked_without_its_text(name):
 def test_completed_call_quoting_a_marker_stays_completed(name, quoted):
     stub = _stub(name, {}, json.dumps({"result": f"log line: {quoted}", "error": None}))
     assert not any(word in stub for word in ("FAILED", "INTERRUPTED", "CANCELLED", "TIMED OUT"))
+
+
+_STEPS = "step\n" * 4000
+RESULTS = {  # tool, result, typed disposition on the row, still uncertain
+    "terminal timeout": ("terminal", {"output": _STEPS + "[Command timed out after 60s]", "exit_code": 124}, None, True),
+    "terminal interrupt": ("terminal", {"output": _STEPS + "[Command interrupted]", "exit_code": 130}, None, True),
+    "mcp lost reply": ("mcp_db_insert", {"error": "connection closed " * 900, "outcome_uncertain": True}, None, True),
+    "typed unknown": ("write_file", {"error": "no answer " * 900}, "unknown", True),
+    "finished": ("terminal", {"output": _STEPS, "exit_code": 0}, None, False),
+    "failed": ("terminal", {"output": _STEPS, "exit_code": 2}, None, False),
+    "finished mcp": ("mcp_db_insert", {"result": _STEPS}, None, False),
+    # The shortened text of a finished call can hold the stub's own wording: it is data, never evidence.
+    "finished, quotes a stub": ("terminal", {"output": f"{_STEPS}INTERRUPTED, {UNKNOWN}", "exit_code": 0}, None, False),
+    "never ran": ("terminal", "[Tool execution skipped — terminal was not started. User interrupt]" + " " * 9000, "none", False),
+    "read-only timeout": ("web_extract", {"error": "x" * 9000, "status": "timeout"}, None, False),
+}
+
+
+def _demoted(rows, *_):
+    return _compressor()._prune_old_tool_results(rows, protect_tail_count=3)[0]
+
+
+def _deduplicated(rows, *_):
+    call = {**rows[1]["tool_calls"][0], "id": "c2"}
+    later = [{**rows[1], "tool_calls": [call]}, {**rows[2], "tool_call_id": "c2"}]
+    return _compressor()._prune_old_tool_results([*rows[:3], *later], protect_tail_count=5)[0][:3]
+
+
+def _excerpted(rows, *_):
+    unread = rows[:3]
+    assert _compressor()._demote_unread_at(unread, 2, {"c1": ("terminal", "{}")}, _PRUNE_MIN_CHARS)
+    return unread
+
+
+def _running_turn(rows, *_):
+    turn = rows[:3]
+    excerpt_running_turn(turn, _compressor())
+    return turn
+
+
+def _lean_tail(rows, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    later = [row for i in range(12) for row in (
+        {"role": "assistant", "content": "", "tool_calls": [{"id": f"r{i}", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": f"r{i}", "content": "ok"})]
+    return demote_stale_tail_tools([*rows[:3], *later], 1, "s1")[0]
+
+
+def _compressor():
+    return ContextCompressor(model="test/model", quiet_mode=True, config_context_length=200_000)
+
+
+@pytest.mark.parametrize("result", RESULTS)
+@pytest.mark.parametrize("shorten", [_demoted, _deduplicated, _excerpted, _running_turn, _lean_tail])
+def test_shortening_a_result_never_settles_a_call_that_may_have_run(shorten, result, tmp_path, monkeypatch):
+    """The marker that proves the call unfinished goes with the cut text, so the row must carry it as a type."""
+    name, body, disposition, uncertain = RESULTS[result]
+    call = {"id": "c1", "type": "function", "function": {"name": name, "arguments": json.dumps({"command": "deploy"})}}
+    row = make_tool_result_message(name, body if isinstance(body, str) else json.dumps(body), "c1", effect_disposition=disposition)
+    rows = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [call]}, row,
+            {"role": "assistant", "content": "a"}, {"role": "user", "content": "b"}, {"role": "assistant", "content": "c"}]
+    before = json.dumps(row)
+
+    shortened = shorten(rows, tmp_path, monkeypatch)
+
+    assert len(shortened[2]["content"]) < len(row["content"]) and json.dumps(row) == before
+    if disposition != "none":  # an excerpt can still show a skipped call's marker, which reads as unfinished
+        assert [c["id"] for c, _uid in pending_calls(shortened[:3])] == (["c1"] if uncertain else [])
+    assert shortened[2].get("effect_disposition") == ("unknown" if uncertain else disposition)
+    # A later pass reads the short text: it must neither lose the type nor invent one.
+    again = _demoted([*shortened[:3], *rows[3:]])
+    assert again[2].get("effect_disposition") == shortened[2].get("effect_disposition")

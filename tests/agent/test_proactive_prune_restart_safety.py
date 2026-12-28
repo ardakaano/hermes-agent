@@ -210,6 +210,48 @@ def test_prune_persistence_failure_is_a_noop(store, writer: str) -> None:
     assert [message["content"] for message in conversation(store, session_id)] == original_contents
     assert _REARM_KEY not in _model_config(store, session_id)
 
+@pytest.mark.parametrize("writer", ["rewrite_pruned_rows", "compact"])
+@pytest.mark.parametrize("tool, result, uncertain", [
+    ("terminal", {"output": "step\n" * 5_000 + "[Command timed out after 60s]", "exit_code": 124}, True),
+    ("mcp_db_insert", {"error": "connection closed " * 1_400, "outcome_uncertain": True}, True),
+    ("terminal", {"output": "step\n" * 5_000, "exit_code": 0}, False),
+    ("mcp_db_insert", {"result": "row " * 6_000}, False),
+], ids=["terminal timeout", "mcp lost reply", "finished terminal", "finished mcp"])
+def test_a_pruned_uncertain_write_is_still_refused_after_a_restart(
+    tmp_path, monkeypatch, writer: str, tool: str, result: dict, uncertain: bool,
+) -> None:
+    """The prune cuts the marker saying a write may have run; the resumed child must still not repeat it."""
+    from agent.subagents import effect_fence
+    from agent.subagents.continuation import effect_fence_note
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    session_id, args = "PRUNED_UNCERTAIN_WRITE", {"command": "make deploy"}
+    history = _history()
+    history[3]["tool_calls"][0]["function"] = {"name": tool, "arguments": json.dumps(args)}
+    history[4]["content"] = json.dumps(result)  # stored by an older build: no tool name, no disposition
+    with open_persistence(profile_scope(home=tmp_path)) as before_restart:
+        seed_session(before_restart, session_id, "subagent")
+        seed_messages(before_restart, session_id, *history)
+        agent = _build_agent(before_restart, session_id)
+        _configure_pruning(agent)
+        in_place = (patch.object(before_restart.messages, "rewrite_pruned_rows", side_effect=PruneRowUnresolved(session_id))
+                    if writer == "compact" else contextlib.nullcontext())
+        with in_place:
+            _, count = agent.context_compressor.prune_tool_results_only(
+                conversation(before_restart, session_id), current_tokens=120_000)
+        assert count >= 1
+
+    effect_fence._fences.clear()
+    try:
+        with open_persistence(profile_scope(home=tmp_path)) as restarted:
+            assert len(conversation(restarted, session_id)[4]["content"]) < 1_000
+            note = effect_fence_note(restarted, "sa-pruned", "parent", session_id, home=tmp_path)
+        assert bool(note) is uncertain
+        assert (effect_fence.refusal(session_id, tool, args) is not None) is uncertain
+        assert effect_fence.refusal(session_id, tool, {"command": "make test"}) is None
+    finally:
+        effect_fence._fences.clear()
+
 def test_archive_model_config_patch_rolls_back_with_transcript(store) -> None:
     session_id = "PRUNE_ATOMIC_ARCHIVE_FAILURE"
     seed_session(
